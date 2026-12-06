@@ -1,0 +1,86 @@
+name: Build GBA ROM
+on:
+  push:
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install ARM toolchain
+        run: sudo apt-get update && sudo apt-get install -y gcc-arm-none-eabi binutils-arm-none-eabi
+      - name: Write startup code and linker script
+        run: |
+          cat > crt0.s <<'EOF'
+          .section .text.start,"ax"
+          .arm
+          .global _start
+          _start:
+              b start_real
+              .space 0xC0-4
+          start_real:
+              mov r0, #0x12
+              msr cpsr_c, r0
+              ldr sp, =0x03007FA0
+              mov r0, #0x1F
+              msr cpsr_c, r0
+              ldr sp, =0x03007E00
+              ldr r0, =__data_load
+              ldr r1, =__data_start
+              ldr r2, =__data_end
+          1:  cmp r1, r2
+              ldrlo r3, [r0], #4
+              strlo r3, [r1], #4
+              blo 1b
+              ldr r0, =__bss_start
+              ldr r1, =__bss_end
+              mov r2, #0
+          2:  cmp r0, r1
+              strlo r2, [r0], #4
+              blo 2b
+              ldr r0, =main
+              bx r0
+              .ltorg
+          EOF
+          cat > gba.ld <<'EOF'
+          ENTRY(_start)
+          MEMORY {
+            rom (rx) : ORIGIN = 0x08000000, LENGTH = 32M
+            iwram (rwx) : ORIGIN = 0x03000000, LENGTH = 30K
+          }
+          SECTIONS {
+            .text : { KEEP(*(.text.start)) *(.text*) *(.rodata*) *(.glue_7) *(.glue_7t) . = ALIGN(4); } > rom
+            __data_load = .;
+            .data : AT(__data_load) { __data_start = .; *(.data*) . = ALIGN(4); __data_end = .; } > iwram
+            .bss (NOLOAD) : { __bss_start = .; *(.bss*) *(COMMON) . = ALIGN(4); __bss_end = .; } > iwram
+            /DISCARD/ : { *(.ARM.exidx*) *(.comment) *(.note*) *(.ARM.attributes) *(.eh_frame*) }
+          }
+          EOF
+      - name: Compile
+        run: |
+          arm-none-eabi-gcc -mcpu=arm7tdmi -marm -c crt0.s -o crt0.o
+          arm-none-eabi-gcc -mcpu=arm7tdmi -mthumb -O2 -Wall -ffreestanding -fno-builtin -fno-tree-loop-distribute-patterns -fno-exceptions -fno-unwind-tables -fno-asynchronous-unwind-tables -c game.c -o game.o
+          arm-none-eabi-gcc -nostdlib -nostartfiles -T gba.ld crt0.o game.o -o game.elf
+          arm-none-eabi-objcopy -O binary game.elf game.gba
+          arm-none-eabi-size game.elf
+      - name: Fix GBA header
+        run: |
+          python3 - <<'PY'
+          rom = bytearray(open("game.gba","rb").read())
+          logo = bytes.fromhex("24ffae51699aa2213d84820a84e409ad11248b98c0817f21a352be199309ce2010464a4af82731ec58c7e83382e3cebf85f4df94ce4b09c194568ac01372a7fc9f844d73a3ca9a615897a327fc039876231dc7610304ae56bf38840040a70efdff52fe036f9530f197fbc08560d68025a963be03014e38e2f9a234ffbb3e0344780090cb88113a9465c07c6387f03cafd625e48b380aac7221d4f807")
+          rom[4:0xA0] = logo
+          rom[0xA0:0xAC] = b"SONIC.EXE".ljust(12, b"\0")
+          rom[0xAC:0xB0] = b"ASEX"
+          rom[0xB0:0xB2] = b"01"
+          rom[0xB2] = 0x96
+          chk = 0
+          for b in rom[0xA0:0xBD]: chk = (chk + b) & 0xFF
+          rom[0xBD] = (-(chk + 0x19)) & 0xFF
+          while len(rom) % 4: rom.append(0)
+          open("SONIC_EXE.gba","wb").write(rom)
+          print("ROM size:", len(rom))
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SONIC_EXE_gba
+          path: SONIC_EXE.gba
